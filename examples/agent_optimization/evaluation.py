@@ -1,5 +1,6 @@
 """Offline answer grading and comparison; no agent calls are made here."""
 
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pandas as pd
@@ -13,12 +14,23 @@ def evaluate_answer_traces(
     traces: list[dict[str, Any]],
     *,
     client: Any = None,
+    max_concurrency: int = 1,
 ) -> pd.DataFrame:
-    """Grade existing traces once each, or report not_run without a client."""
+    """Grade traces, or report not_run without a client.
+
+    Concurrency defaults to one. Keep higher bounds within the API limits for your
+    project.
+    """
+    if max_concurrency < 1:
+        raise ValueError("max_concurrency must be at least 1.")
+
     tickets_by_id = {ticket["ticket_id"]: ticket for ticket in tickets}
-    rows = []
-    for trace in traces:
-        ticket = tickets_by_id[trace["ticket_id"]]
+    trace_inputs = [(tickets_by_id[trace["ticket_id"]], trace) for trace in traces]
+
+    def grade_trace(
+        trace_input: tuple[dict[str, Any], dict[str, Any]],
+    ) -> dict[str, Any]:
+        ticket, trace = trace_input
         grade = {
             "judge_model": JUDGE_MODEL,
             "judge_status": "not_run",
@@ -40,6 +52,16 @@ def evaluate_answer_traces(
                     judge_status="error",
                     reason=f"Judge request failed ({type(exc).__name__}); no grade available.",
                 )
+        return grade
+
+    if client is None or max_concurrency == 1:
+        grades = [grade_trace(trace_input) for trace_input in trace_inputs]
+    else:
+        with ThreadPoolExecutor(max_workers=max_concurrency) as executor:
+            grades = list(executor.map(grade_trace, trace_inputs))
+
+    rows = []
+    for (ticket, trace), grade in zip(trace_inputs, grades):
         rows.append(
             {
                 "variant": trace["variant"],
